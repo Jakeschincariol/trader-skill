@@ -284,7 +284,13 @@ def apply_fill(portfolio_path, cfg, symbol, side, qty, price, date):
             pos = {"ticker": symbol, "shares": 0.0, "lots": []}
             pf["positions"].append(pos)
         lots = pos.setdefault("lots", [])
-        lots.append({"id": "%s-%d" % (symbol, len(lots) + 1), "date": date, "shares": qty, "cost": cost})
+        existing = {str(l.get("id", "")) for l in lots}
+        nums = [int(m.group(1)) for lid in existing
+                for m in [re.match(r"^%s-(\d+)$" % re.escape(symbol), lid)] if m]
+        n = max(nums, default=len(lots)) + 1
+        while "%s-%d" % (symbol, n) in existing:
+            n += 1
+        lots.append({"id": "%s-%d" % (symbol, n), "date": date, "shares": qty, "cost": cost})
         pos["shares"] = round(float(pos.get("shares", 0)) + qty, 6)
         pf["cash"] = round(float(pf.get("cash", 0)) - cost, 2)
     else:

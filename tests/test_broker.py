@@ -10,6 +10,7 @@ from _load import load, ROOT, FIX
 
 ticket = load("trader-broker", "ticket")
 check = load("trader-risk", "check")
+lots_mod = load("trader-tax", "lots")
 
 CFG_PATH = os.path.join(ROOT, "trader-budget", "config.example.json")
 ORDERS_PATH = os.path.join(FIX, "trader-risk", "orders-reel.json")
@@ -218,6 +219,28 @@ class Flow(unittest.TestCase):
         code, _, err = run(["fill", "--symbol", "KO", "--side", "sell", "--qty", "5", "--price", "90",
                             "--portfolio", self.pf, "--config", self.cfg])
         self.assertEqual(code, 1)
+
+    def test_fill_buy_after_fifo_sell_assigns_unique_lot_id(self):
+        with open(self.cfg) as fh:
+            cfg = json.load(fh)
+        ticket.apply_fill(self.pf, cfg, "KO", "buy", 2, 60, "2025-01-02")
+        ticket.apply_fill(self.pf, cfg, "KO", "buy", 1, 70, "2026-01-02")
+        ticket.apply_fill(self.pf, cfg, "KO", "sell", 2.5, 90, "2026-10-01")
+        pf = ticket.apply_fill(self.pf, cfg, "KO", "buy", 1, 90, "2026-10-10")
+        lot_ids = [l["id"] for l in pf["positions"][0]["lots"]]
+        self.assertEqual(lot_ids, ["KO-2", "KO-3"])
+
+        sold = lots_mod.day("2026-10-15")
+        sale = lots_mod.simulate_sale(lots_mod.lots_of(pf)["KO"], 0.5, 50.0, sold, "fifo")
+        washes = lots_mod.wash_check("KO", sold, sale["lots"], pf, [], {"KO": 50.0})
+        self.assertEqual(len(washes), 1)
+        self.assertEqual(washes[0]["shares"], 1.0)
+
+        lots_mod.record_sale(pf, "KO", sale, sold, 50.0, {})
+        self.assertEqual(pf["positions"][0]["shares"], 1.0)
+        self.assertEqual(len(pf["positions"][0]["lots"]), 1)
+        self.assertEqual(pf["positions"][0]["lots"][0]["id"], "KO-3")
+        self.assertEqual(pf["positions"][0]["lots"][0]["cost"], 90.0)
 
 
 if __name__ == "__main__":
