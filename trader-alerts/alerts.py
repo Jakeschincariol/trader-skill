@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Price alerts and the NYSE clock for trader-alerts. Standard library only.
+"""Price alerts and the NSE clock for trader-alerts. Standard library only.
 
-    python3 alerts.py clock                          # is the NYSE open? next open / close
+    python3 alerts.py clock                          # is the NSE open? next open / close
     python3 alerts.py quote AAPL KO --write          # quotes -> trader/prices.json
     python3 alerts.py quote --holdings --write       # every ticker in your portfolio and targets
     python3 alerts.py add --symbol AAPL --above 350  # rules live in trader/alerts.json
@@ -17,7 +17,7 @@ Rule types:
   below / stop  the price is at or below "price" (a stop or a dip to buy)
   pct_move      the price moved "pct" percent or more from the previous close
                 (or from "ref" if you give one); "direction": "up" or "down"
-  opening_bell  the NYSE opened today (rings once per trading day)
+  opening_bell  the NSE opened today (rings once per trading day)
 
 An above / below alert rings ONCE and then stays quiet until you reset it,
 unless the rule has "rearm": true (it re-arms when the price crosses back).
@@ -30,9 +30,9 @@ Quotes (free, delayed, for alerts only, never for placing orders):
           CSV; it answered 404 on 2026-10-13, kept for when it is back)
   --offline DIR reads DIR/<source>-<TICKER>.json|csv instead of the network.
 
-NYSE calendar: the 2026 and 2027 holidays and 1:00 p.m. early closes as
-published at https://www.nyse.com/markets/hours-calendars (read 2026-10-13).
-Outside those years the clock says the holiday list is unknown.
+NSE calendar: 2026 equity-market holidays as published at
+https://www.nseindia.com/resources/exchange-communication-holidays (read
+2026-12-11). Outside 2026 the clock says the holiday list is unknown.
 """
 
 import argparse
@@ -49,37 +49,29 @@ import urllib.request
 UA = "Mozilla/5.0 (compatible; trader-skill/1.0; +https://github.com/Jakeschincariol/trader-skill)"
 PAUSE = 0.5  # seconds between requests: be polite to free endpoints
 
-NYSE_HOLIDAYS = {
-    "2026-01-01": "New Year's Day",
-    "2026-01-19": "Martin Luther King, Jr. Day",
-    "2026-02-16": "Washington's Birthday",
+NSE_HOLIDAYS = {
+    "2026-01-15": "Municipal Corporation Election - Maharashtra",
+    "2026-01-26": "Republic Day",
+    "2026-03-03": "Holi",
+    "2026-03-26": "Shri Ram Navami",
+    "2026-03-31": "Shri Mahavir Jayanti",
     "2026-04-03": "Good Friday",
-    "2026-05-25": "Memorial Day",
-    "2026-06-19": "Juneteenth National Independence Day",
-    "2026-07-03": "Independence Day (observed)",
-    "2026-09-07": "Labor Day",
-    "2026-11-26": "Thanksgiving Day",
-    "2026-12-25": "Christmas Day",
-    "2027-01-01": "New Year's Day",
-    "2027-01-18": "Martin Luther King, Jr. Day",
-    "2027-02-15": "Washington's Birthday",
-    "2027-03-26": "Good Friday",
-    "2027-05-31": "Memorial Day",
-    "2027-06-18": "Juneteenth National Independence Day (observed)",
-    "2027-07-05": "Independence Day (observed)",
-    "2027-09-06": "Labor Day",
-    "2027-11-25": "Thanksgiving Day",
-    "2027-12-24": "Christmas Day (observed)",
+    "2026-04-14": "Dr. Babasaheb Ambedkar Jayanti",
+    "2026-05-01": "Maharashtra Din / Buddha Pournima",
+    "2026-05-28": "Bakri ID (Id-Uz-Zuha)",
+    "2026-06-26": "Muharram",
+    "2026-09-14": "Ganesh Chaturthi",
+    "2026-10-02": "Mahatma Gandhi Jayanti",
+    "2026-10-20": "Dussehra",
+    "2026-11-10": "Diwali-Balipratipada",
+    "2026-11-24": "Guru Nanak Jayanti",
+    "2026-12-25": "Christmas",
 }
-NYSE_EARLY_CLOSE = {  # 1:00 p.m. ET
-    "2026-11-27": "day after Thanksgiving",
-    "2026-12-24": "Christmas Eve",
-    "2027-11-26": "day after Thanksgiving",
-}
-CALENDAR_YEARS = (2026, 2027)
-OPEN = datetime.time(9, 30)
-CLOSE = datetime.time(16, 0)
-EARLY = datetime.time(13, 0)
+CALENDAR_YEARS = (2026,)
+IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+OPEN = datetime.time(9, 15)
+CLOSE = datetime.time(15, 30)
+DAY_TRADE_EXIT_BY = datetime.time(15, 15)
 
 
 class AlertError(Exception):
@@ -88,74 +80,46 @@ class AlertError(Exception):
 
 # ---------------------------------------------------------------- time
 
-def _nth_sunday(year, month, n):
-    d = datetime.date(year, month, 1)
-    d += datetime.timedelta(days=(6 - d.weekday()) % 7)
-    return d + datetime.timedelta(weeks=n - 1)
-
-
-def eastern_offset(utc):
-    """Hours from UTC for New York: -4 in daylight time, -5 otherwise.
-    DST runs from 2:00 a.m. on the second Sunday of March to 2:00 a.m. on the
-    first Sunday of November (US rule since 2007)."""
-    y = utc.year
-    start = datetime.datetime.combine(_nth_sunday(y, 3, 2), datetime.time(7, 0))   # 2:00 EST
-    end = datetime.datetime.combine(_nth_sunday(y, 11, 1), datetime.time(6, 0))    # 2:00 EDT
-    naive = utc.replace(tzinfo=None)
-    return -4 if start <= naive < end else -5
-
-
-def to_eastern(utc):
-    return utc.replace(tzinfo=None) + datetime.timedelta(hours=eastern_offset(utc))
-
-
-def eastern_to_utc(local):
-    for off in (-4, -5):
-        utc = local - datetime.timedelta(hours=off)
-        if eastern_offset(utc) == off:
-            return utc
-    return local + datetime.timedelta(hours=5)
-
-
 def parse_now(text):
-    """ISO time -> naive UTC. A time without an offset is taken as New York time."""
+    """ISO time -> naive UTC. A time without an offset is taken as IST."""
     if not text:
         return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0, tzinfo=None)
     t = text.strip().replace("Z", "+00:00")
     try:
         dt = datetime.datetime.fromisoformat(t)
     except ValueError:
-        raise AlertError("--now wants an ISO time like 2026-10-13T09:31 (New York) or ...Z (UTC)")
+        raise AlertError("--now wants an ISO time like 2026-10-13T09:15 (IST) or ...Z (UTC)")
     if dt.tzinfo is None:
-        return eastern_to_utc(dt)
+        return dt.replace(tzinfo=IST).astimezone(datetime.timezone.utc).replace(tzinfo=None)
     return (dt - dt.utcoffset()).replace(tzinfo=None)
 
 
 def trading_day(d):
-    """(is_trading_day, reason). Weekends and the NYSE holiday list."""
+    """(is_trading_day, reason). Weekends and the NSE holiday list."""
     if d.weekday() >= 5:
         return False, "weekend"
-    name = NYSE_HOLIDAYS.get(d.isoformat())
+    name = NSE_HOLIDAYS.get(d.isoformat())
     if name:
-        return False, "NYSE holiday: " + name
+        return False, "NSE holiday: " + name
     return True, ""
 
 
 def session(d):
-    """(open_time, close_time) in New York time, or None if closed all day."""
+    """(open_time, close_time) in IST, or None if closed all day."""
     ok, _ = trading_day(d)
     if not ok:
         return None
-    return OPEN, (EARLY if d.isoformat() in NYSE_EARLY_CLOSE else CLOSE)
+    return OPEN, CLOSE
 
 
 def market_status(now_utc):
-    local = to_eastern(now_utc)
+    local = now_utc.replace(tzinfo=datetime.timezone.utc).astimezone(IST)
     d = local.date()
     ok, reason = trading_day(d)
-    st = {"now_new_york": local.strftime("%Y-%m-%d %H:%M"), "date": d.isoformat(),
+    st = {"now_ist": local.strftime("%Y-%m-%d %H:%M"), "date": d.isoformat(),
           "weekday": local.strftime("%A"), "calendar_known": d.year in CALENDAR_YEARS,
-          "open": False, "reason": reason, "early_close": NYSE_EARLY_CLOSE.get(d.isoformat())}
+          "open": False, "reason": reason,
+          "day_trade_exit_by": DAY_TRADE_EXIT_BY.strftime("%H:%M")}
     s = session(d)
     if s:
         o, c = s
@@ -171,7 +135,7 @@ def market_status(now_utc):
     nd = d if (s and local.time() < s[0]) else d + datetime.timedelta(days=1)
     for _ in range(15):
         if session(nd):
-            st["next_open"] = "%s 09:30" % nd.isoformat()
+            st["next_open"] = "%s 09:15" % nd.isoformat()
             break
         nd += datetime.timedelta(days=1)
     return st
@@ -180,12 +144,19 @@ def market_status(now_utc):
 # ---------------------------------------------------------------- quotes
 
 def stooq_url(sym):
-    return "https://stooq.com/q/l/?s=%s.us&f=sd2t2ohlcv&h&e=csv" % sym.lower().replace(".", "-")
+    symbol = sym.lower()
+    suffix = "" if symbol.endswith(".ns") else ".us"
+    if not symbol.endswith(".ns"):
+        symbol = symbol.replace(".", "-")
+    return "https://stooq.com/q/l/?s=%s%s&f=sd2t2ohlcv&h&e=csv" % (symbol, suffix)
 
 
 def yahoo_url(sym):
+    symbol = sym.upper()
+    if not symbol.endswith(".NS"):
+        symbol = symbol.replace(".", "-")
     return "https://query1.finance.yahoo.com/v8/finance/chart/%s?range=1d&interval=1d" % (
-        sym.upper().replace(".", "-"))
+        symbol)
 
 
 def parse_stooq(text, sym):
@@ -335,9 +306,8 @@ def evaluate(rules, quotes, status, state, now_utc):
         typ = {"stop": "below", "target": "above"}.get(r["type"], r["type"])
         if typ == "opening_bell":
             if status["open"] and rung.get(rid, "")[:10] != today:
-                rings.append({"id": rid, "symbol": "", "message": "Opening bell: the NYSE is open (%s New York)%s."
-                              % (status["now_new_york"], (", early close at 1:00 p.m. today, "
-                                                          + status["early_close"]) if status.get("early_close") else "")})
+                rings.append({"id": rid, "symbol": "", "message": "Opening bell: the NSE is open (%s IST)."
+                              % status["now_ist"]})
                 rung[rid] = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
             continue
         sym = r["symbol"].upper()
@@ -402,15 +372,17 @@ def cmd_clock(a):
     if a.json:
         print(json.dumps(st, indent=2))
     else:
-        print("New York %s (%s): NYSE %s, %s." % (st["now_new_york"], st["weekday"],
+        print("India %s (%s): NSE %s, %s." % (st["now_ist"], st["weekday"],
                                                   "OPEN" if st["open"] else "closed", st["reason"]))
         if st.get("opens"):
-            print("Today's session: %s to %s%s." % (st["opens"], st["closes"],
-                                                    (" (early close: %s)" % st["early_close"]) if st.get("early_close") else ""))
+            print("Today's session: %s to %s IST; close day trades by %s." %
+                  (st["opens"], st["closes"], st["day_trade_exit_by"]))
         if not st["open"] and st.get("next_open"):
-            print("Next open: %s New York." % st["next_open"])
+            print("Next open: %s IST." % st["next_open"])
         if not st["calendar_known"]:
-            print("Holiday list covers %s only: check nyse.com for this date." % " and ".join(map(str, CALENDAR_YEARS)))
+            print("NSE holiday list covers %s only: check "
+                  "https://www.nseindia.com/resources/exchange-communication-holidays for this date." %
+                  " and ".join(map(str, CALENDAR_YEARS)))
     return 0 if st["open"] else 1
 
 
@@ -459,8 +431,9 @@ def cmd_check(a):
         print(json.dumps({"market": status, "rings": rings, "errors": errors,
                           "quotes": {s: q["price"] for s, q in quotes.items()}}, indent=2))
     else:
-        print("NYSE %s (%s New York, %s)." % ("OPEN" if status["open"] else "closed", status["now_new_york"],
-                                              status["reason"]))
+        print("NSE %s (%s IST, %s; day trades close by %s IST)." %
+              ("OPEN" if status["open"] else "closed", status["now_ist"],
+               status["reason"], status["day_trade_exit_by"]))
         for r in rings:
             print("ALERT " + r["message"])
         if not rings:
@@ -535,16 +508,16 @@ def cmd_reset(a):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Price alerts and the NYSE clock (trader-alerts).")
+    ap = argparse.ArgumentParser(description="Price alerts and the NSE clock (trader-alerts).")
     sub = ap.add_subparsers(dest="cmd")
 
     def net(p):
         p.add_argument("--source", default="yahoo", choices=["yahoo", "stooq"])
         p.add_argument("--offline", metavar="DIR", help="read <source>-<TICKER>.json|csv files, no network")
-        p.add_argument("--now", help="pretend it is this time (ISO; no offset = New York time)")
+        p.add_argument("--now", help="pretend it is this time (ISO; no offset = IST)")
         p.add_argument("--json", action="store_true")
 
-    p = sub.add_parser("clock", help="is the NYSE open?")
+    p = sub.add_parser("clock", help="is the NSE open?")
     p.add_argument("--now")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("quote", help="latest delayed quotes")

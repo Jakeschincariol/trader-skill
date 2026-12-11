@@ -128,6 +128,11 @@ to Needs approval too.
    `get_all_positions`), `ticket.py fill` adds it to `trader/portfolio.json`
    as a tax lot for trader-tax. Then the next ticket.
 
+For an NSE-listed day trade (a ticker ending in `.NS`), close the position by
+15:15 Asia/Kolkata time. Use the same risk check and explicit user and broker
+approvals for the exit order; this workflow does not close positions
+automatically.
+
 ## Example: the reel
 
 ```
