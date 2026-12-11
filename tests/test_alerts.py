@@ -14,12 +14,10 @@ alerts = load("trader-alerts", "alerts")
 QDIR = os.path.join(FIX, "trader-alerts")
 DT = datetime.datetime
 
-# NYSE holidays as published at https://www.nyse.com/markets/hours-calendars (read 2026-10-13)
-NYSE_2026 = ["2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25", "2026-06-19",
-             "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25"]
-NYSE_2027 = ["2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31", "2027-06-18",
-             "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24"]
-EARLY = ["2026-11-27", "2026-12-24", "2027-11-26"]
+# NSE equity-market holidays from https://www.nseindia.com/resources/exchange-communication-holidays (read 2026-12-11)
+NSE_2026 = ["2026-01-15", "2026-01-26", "2026-03-03", "2026-03-26", "2026-03-31", "2026-04-03",
+            "2026-04-14", "2026-05-01", "2026-05-28", "2026-06-26", "2026-09-14", "2026-10-02",
+            "2026-10-20", "2026-11-10", "2026-11-24", "2026-12-25"]
 
 
 def ny(text):
@@ -35,21 +33,17 @@ def run(argv):
 
 class Calendar(unittest.TestCase):
     def test_holidays_match_the_published_list(self):
-        self.assertEqual(sorted(alerts.NYSE_HOLIDAYS), NYSE_2026 + NYSE_2027)
-        self.assertEqual(sorted(alerts.NYSE_EARLY_CLOSE), EARLY)
-        for d in list(alerts.NYSE_HOLIDAYS) + list(alerts.NYSE_EARLY_CLOSE):
+        self.assertEqual(sorted(alerts.NSE_HOLIDAYS), NSE_2026)
+        for d in alerts.NSE_HOLIDAYS:
             self.assertLess(datetime.date.fromisoformat(d).weekday(), 5, d)
 
-    def test_daylight_saving_switches(self):
-        self.assertEqual(alerts.eastern_offset(DT(2026, 3, 8, 6, 59)), -5)
-        self.assertEqual(alerts.eastern_offset(DT(2026, 3, 8, 7, 0)), -4)
-        self.assertEqual(alerts.eastern_offset(DT(2026, 11, 1, 5, 59)), -4)
-        self.assertEqual(alerts.eastern_offset(DT(2026, 11, 1, 6, 0)), -5)
-        self.assertEqual(alerts.eastern_offset(DT(2027, 3, 14, 7, 0)), -4)
+    def test_indian_time_is_ist(self):
+        self.assertEqual(ny("2026-10-13T09:15"), DT(2026, 10, 13, 3, 45))
+        self.assertEqual(ny("2026-12-01T15:30"), DT(2026, 12, 1, 10, 0))
 
     def test_parse_now(self):
-        self.assertEqual(ny("2026-10-13T09:30"), DT(2026, 10, 13, 13, 30))
-        self.assertEqual(ny("2026-12-01T09:30"), DT(2026, 12, 1, 14, 30))
+        self.assertEqual(ny("2026-10-13T09:30"), DT(2026, 10, 13, 4, 0))
+        self.assertEqual(ny("2026-12-01T09:30"), DT(2026, 12, 1, 4, 0))
         self.assertEqual(ny("2026-10-13T20:00:01Z"), DT(2026, 10, 13, 20, 0, 1))
         with self.assertRaises(alerts.AlertError):
             ny("tomorrow")
@@ -57,23 +51,27 @@ class Calendar(unittest.TestCase):
     def test_market_status(self):
         st = alerts.market_status(ny("2026-10-13T10:00"))
         self.assertTrue(st["open"])
-        self.assertFalse(alerts.market_status(ny("2026-10-13T09:29"))["open"])
-        self.assertEqual(alerts.market_status(ny("2026-10-13T09:29"))["next_open"], "2026-10-13 09:30")
-        after = alerts.market_status(ny("2026-10-13T16:00"))
+        self.assertEqual(st["now_ist"], "2026-10-13 10:00")
+        self.assertEqual(st["day_trade_exit_by"], "15:15")
+        self.assertFalse(alerts.market_status(ny("2026-10-13T09:14"))["open"])
+        self.assertTrue(alerts.market_status(ny("2026-10-13T09:15"))["open"])
+        self.assertTrue(alerts.market_status(ny("2026-10-13T15:29"))["open"])
+        self.assertFalse(alerts.market_status(ny("2026-10-13T15:30"))["open"])
+        before = alerts.market_status(ny("2026-10-13T09:14"))
+        self.assertEqual(before["next_open"], "2026-10-13 09:15")
+        after = alerts.market_status(ny("2026-10-13T15:30"))
         self.assertFalse(after["open"])
-        self.assertEqual(after["next_open"], "2026-10-14 09:30")
-        july = alerts.market_status(ny("2026-07-03T11:00"))
-        self.assertFalse(july["open"])
-        self.assertIn("Independence Day", july["reason"])
-        self.assertEqual(july["next_open"], "2026-07-06 09:30")
-        self.assertTrue(alerts.market_status(ny("2026-11-27T12:59"))["open"])
-        self.assertFalse(alerts.market_status(ny("2026-11-27T13:00"))["open"])
-        xmas = alerts.market_status(ny("2027-12-24T10:00"))
+        self.assertEqual(after["next_open"], "2026-10-14 09:15")
+        holiday = alerts.market_status(ny("2026-01-15T10:00"))
+        self.assertFalse(holiday["open"])
+        self.assertIn("NSE holiday: Municipal Corporation Election", holiday["reason"])
+        self.assertEqual(holiday["next_open"], "2026-01-16 09:15")
+        xmas = alerts.market_status(ny("2026-12-25T10:00"))
         self.assertFalse(xmas["open"])
-        self.assertEqual(xmas["next_open"], "2027-12-27 09:30")
-        self.assertTrue(alerts.market_status(ny("2027-12-31T10:00"))["open"])
+        self.assertEqual(xmas["reason"], "NSE holiday: Christmas")
+        self.assertFalse(alerts.market_status(ny("2026-10-17T10:00"))["open"])
         self.assertEqual(alerts.market_status(ny("2026-10-17T10:00"))["reason"], "weekend")
-        self.assertFalse(alerts.market_status(ny("2028-03-01T10:00"))["calendar_known"])
+        self.assertFalse(alerts.market_status(ny("2027-03-01T10:00"))["calendar_known"])
 
 
 class Quotes(unittest.TestCase):
@@ -96,6 +94,17 @@ class Quotes(unittest.TestCase):
     def test_urls(self):
         self.assertEqual(alerts.stooq_url("BRK.B"), "https://stooq.com/q/l/?s=brk-b.us&f=sd2t2ohlcv&h&e=csv")
         self.assertIn("/chart/BRK-B?", alerts.yahoo_url("brk.b"))
+        self.assertEqual(alerts.stooq_url("RELIANCE.NS"), "https://stooq.com/q/l/?s=reliance.ns&f=sd2t2ohlcv&h&e=csv")
+        self.assertEqual(alerts.yahoo_url("reliance.ns"),
+                         "https://query1.finance.yahoo.com/v8/finance/chart/RELIANCE.NS?range=1d&interval=1d")
+
+    def test_ns_alert_symbol_is_preserved(self):
+        rules = [{"id": "reliance-target", "symbol": "RELIANCE.NS", "type": "above", "price": 100}]
+        quote = {"RELIANCE.NS": {"price": 101.0}}
+        now = ny("2026-10-13T10:00")
+        status = alerts.market_status(now)
+        rings, _ = alerts.evaluate(rules, quote, status, {}, now)
+        self.assertEqual(rings[0]["symbol"], "RELIANCE.NS")
 
     def test_offline_quotes_and_errors(self):
         q, errors = alerts.get_quotes(["AAPL", "KO", "ZZZZ", "NOPE"], "yahoo", QDIR)
@@ -223,7 +232,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(run(["clock", "--now", "2026-10-13T10:00"])[0], 0)
         code, text, _ = run(["clock", "--now", "2026-12-25T10:00"])
         self.assertEqual(code, 1)
-        self.assertIn("Christmas Day", text)
+        self.assertIn("NSE holiday: Christmas", text)
 
     def test_check_without_rules(self):
         code, _, err = run(["check", "--rules", self.rules, "--offline", QDIR])
