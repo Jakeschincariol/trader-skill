@@ -26,8 +26,8 @@ learning of the trade and never more than 45 days after it, so by the time
 anyone can read it the trade is days or weeks old. There is no inside
 information here: only public filings, read quickly. Say that every time.
 
-Tool in this folder (standard library Python; `pdftotext` from poppler is
-optional, to read the PDFs locally):
+Tool in this folder (standard library plus an optional pypdf; `pdftotext` from
+poppler is used when installed, pypdf otherwise):
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/ptr.py" --help
@@ -53,6 +53,10 @@ python3 "${CLAUDE_SKILL_DIR}/ptr.py" --help
   the member. Pelosi's 2026 trades are all SP: Paul Pelosi.
 - **Say the delay.** Each row shows how many days passed between the trade
   and the filing; over 45 is flagged as late.
+- **Never pass over a `!` line.** Without poppler the PDF is read by pypdf and reflowed,
+  and a row the reflow could not complete is flagged with `!` naming the ticker. Read that
+  PTR's PDF before quoting the flagged row, and say in the write-up which row was
+  unreadable. An amount flagged as missing its upper bound is NOT an exact figure.
 - **Options are options.** A call bought with a strike and an expiry is not
   a share purchase. The tool reads contracts, strike and expiry from the
   description and marks exercises.
@@ -88,8 +92,11 @@ python3 "${CLAUDE_SKILL_DIR}/ptr.py" fetch 20035143
 python3 "${CLAUDE_SKILL_DIR}/ptr.py" parse ptr.txt --filed 2026-08-21 --json
 ```
 
-`fetch` saves the PDF and, if `pdftotext` is installed, prints the rows. If it
-is not installed, open the saved PDF and read it directly: you can read PDFs.
+`fetch` saves the PDF and prints the rows, using `pdftotext -layout` when poppler
+is installed and pypdf when it is not. Do NOT fall back to opening the PDF
+yourself: rendering these PDFs needs poppler too, and their text is drawn as
+glyph indices against subset fonts, so without a reader you get font tables, not
+words. Install poppler (`brew install poppler`) or pypdf (`pip install pypdf`).
 `parse` turns `pdftotext -layout` text into rows. Check the row count against
 the PDF when a report runs over several pages.
 

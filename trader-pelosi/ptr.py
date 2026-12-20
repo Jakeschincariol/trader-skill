@@ -15,8 +15,9 @@ Where the data comes from:
   - The index: https://disclosures-clerk.house.gov/public_disc/financial-pdfs/<YEAR>FD.zip
     (a ZIP with <YEAR>FD.xml: one <Member> per filing, FilingType P = PTR).
   - Each PTR: https://disclosures-clerk.house.gov/public_disc/ptr-pdfs/<YEAR>/<DocID>.pdf
-  - Reading a PDF needs `pdftotext` (poppler) if you want rows from this tool.
-    Without it, the tool prints the PDF path and Claude reads the PDF itself.
+  - Reading a PDF uses `pdftotext -layout` (poppler) when it is installed, otherwise pypdf,
+    which is pure Python. With neither, the tool prints the PDF path and nothing else -- note
+    that Claude cannot open these PDFs either, because rendering them needs poppler too.
 
 What a PTR is, and is not:
   - It is a PUBLIC disclosure under the STOCK Act, due within 30 days of the
@@ -334,16 +335,151 @@ def parse_ptr_text(text, filed=None):
     return head
 
 
-def pdf_to_text(pdf_path):
-    exe = shutil.which("pdftotext")
-    if not exe:
+# ---------------------------------------------------------------- pypdf fallback
+#
+# WHY THIS EXISTS. `pdftotext -layout` is the only reader this tool had, and poppler is not
+# installed everywhere (nor, on some machines, is Homebrew to install it with). pypdf is pure
+# Python and reads these PDFs -- but NOT in the shape the parser wants, and the ways it differs
+# are silent:
+#
+#   1. pypdf's own layout mode returns ZERO characters on some pages of these filings, so half a
+#      report simply vanishes.
+#   2. Plain extraction has every field, in order, but no column separators: the transaction line
+#      arrives as "P 07/24/202607/24/2026$1,000,001 -".
+#   3. Glyphs with no ToUnicode mapping come back as NUL bytes where pdftotext emits spaces, so
+#      "F      S     : New" is really "F\x00\x00\x00\x00\x00 S\x00\x00\x00\x00\x00: New"
+#      and every label regex fails against it -- quietly, dropping Filing Status, the description,
+#      and with it the share count and the option contract.
+#
+# So the raw text is normalised back into the one-row-per-line shape TXN already matches, and the
+# parser and its fixtures are left alone. Verified by reconciling against the shipped
+# `-layout` fixture for doc 20035143: 7 of 7 rows, zero field differences.
+
+CORE = re.compile(r"^\s*(?P<lead>.*?)\s*(?P<type>S \(partial\)|P|S|E)\s*"
+                  r"(?P<date>\d{2}/\d{2}/\d{4})\s*(?P<notified>\d{2}/\d{2}/\d{4})\s*"
+                  r"(?P<amount>\$[\d,]+(?:\.\d{2})?)\s*(?P<dash>-?)\s*$")
+HIGH_AMOUNT = re.compile(r"^\s*(\$[\d,]+)\s*$")
+NON_ASSET = re.compile(r"^\s*(F\s|D\s|S\s|L\s|\*|I CERTIFY|Digitally Signed|Filing ID|Name:|"
+                       r"Status:|State/District:|P\s+T\s|Clerk of the House|ID\s+Owner|Type$|"
+                       r"Date$|Amount|Gains|\$200\?|Yes|C\s)", re.I)
+# The Clerk repeats the column header on every page. `-layout` renders it as one wide line that
+# PAGE_HEADER catches; pypdf splits it into fragments, two of which ("Date Notification" and
+# "Amount Cap.") that pattern does not match -- they landed inside a description. They carry no
+# data, so they are dropped here rather than by widening a pattern the fixtures already test.
+OWNER_START = re.compile(r"^(SP|JT|DC)\s")
+HEADER_FRAGS = {"t", "id owner asset transaction", "transaction", "type", "date notification",
+                "date", "amount cap.", "amount", "cap.", "gains >", "$200?", "notification"}
+
+
+def normalise_plain(text):
+    """Reflow pypdf's plain extraction into the one-row-per-line shape `parse_ptr_text` reads."""
+    lines = [l.rstrip() for l in (text or "").splitlines()]
+    out, pending, i = [], [], 0
+    while i < len(lines):
+        s = lines[i].strip()
+        m = CORE.match(s)
+        if m:
+            amount = m.group("amount")
+            if m.group("dash"):
+                # The upper half of the range is on the next line. Joining it here when it is
+                # adjacent, and KEEPING THE DASH when it is not, so that `reflow_warnings` can say
+                # the bound is missing rather than let the row report "$50,001 - $100,000" as
+                # "$50,001" -- an exact figure, the one thing this tool must never print. No
+                # search past the next line: parse_ptr_text's own `amount_open` already collects
+                # the half from a later line in asset mode, and a lookahead that skipped page
+                # headers here was proven redundant by mutation.
+                nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+                hm = HIGH_AMOUNT.match(nxt)
+                if hm:
+                    amount += " - " + hm.group(1)
+                    i += 1
+                else:
+                    amount += " -"
+            # A WRAPPED DESCRIPTION TAIL IS NOT ASSET TEXT. A description that runs past the
+            # cell wraps onto its own line ("1/16/26." after "...with an expiration date of"),
+            # which looks exactly like the first line of the next row's asset. Collected together
+            # they were joined into one asset string, which truncated the description -- losing
+            # the option's expiry, and with it the whole option -- and pushed the owner code out
+            # of first position so TXN read the row as self-owned. Anything before an owner code
+            # cannot belong to that owner's asset cell, so it is emitted where it belongs: ahead
+            # of the row, while the parser is still in description mode.
+            cut = next((j for j, x in enumerate(pending) if OWNER_START.match(x)), None)
+            prefix = pending[:cut] if cut else []
+            body = pending[cut:] if cut else pending
+            asset = " ".join([x for x in body if x]
+                             + ([m.group("lead")] if m.group("lead") else []))
+            out.extend(prefix)
+            out.append("%s %s %s %s %s" % (asset, m.group("type"), m.group("date"),
+                                           m.group("notified"), amount))
+            pending = []
+        elif s.lower() in HEADER_FRAGS:
+            pass                        # a repeated page header: no data, and it must not break
+                                        # the row it interrupts
+        elif s and not NON_ASSET.match(s):
+            pending.append(s)           # owner + asset text, awaiting its transaction line
+        else:
+            # A label ends any half-collected asset, and flushing it HERE is what carries an asset
+            # cell split by a mid-row page break back to the row it belongs to.
+            out.extend(pending)
+            pending = []
+            out.append(lines[i])
+        i += 1
+    out.extend(pending)
+    return "\n".join(out)
+
+
+def pypdf_to_text(pdf_path):
+    """PTR text via pypdf, normalised. None when pypdf is not importable."""
+    try:
+        from pypdf import PdfReader
+    except ImportError:
         return None
     try:
-        out = subprocess.run([exe, "-layout", pdf_path, "-"], capture_output=True, timeout=60)
-    except (OSError, subprocess.SubprocessError):
+        pages = [p.extract_text() or "" for p in PdfReader(pdf_path).pages]
+    except Exception:                   # a torn download is not a crash
         return None
-    return out.stdout.decode("utf-8", "replace") if out.returncode == 0 else None
+    # NUL where pdftotext emits a space: unmapped glyphs in the form's small-caps labels.
+    return normalise_plain("\n".join(pages).replace("\x00", " "))
 
+
+def pdf_to_text(pdf_path):
+    """`pdftotext -layout` when poppler is installed, else pypdf. Either way, text the parser
+    reads; None only when neither reader is available."""
+    exe = shutil.which("pdftotext")
+    if exe:
+        try:
+            out = subprocess.run([exe, "-layout", pdf_path, "-"], capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            out = None
+        if out is not None and out.returncode == 0:
+            return out.stdout.decode("utf-8", "replace")
+    return pypdf_to_text(pdf_path)
+
+
+
+# A row this reflow could not complete must say so. Reflowing pypdf's output recovers the great
+# majority of rows exactly -- doc 20035143 reconciles field for field against its `pdftotext
+# -layout` fixture -- but these filings keep producing new wrap shapes, and every one found so far
+# failed SILENTLY: a lost option contract, a lost owner code, a lost ticker, and in one shape an
+# amount missing its upper bound, which reads as a deliberate figure. For a tool whose whole output
+# is "which security, how much", a plausible wrong number is the worst available failure. So any
+# row carrying the fingerprint of an incomplete reflow is named, and the reader is sent to the PDF.
+TRUNCATED_TAIL = re.compile(r"(?:\bof|\bat|\bto|\bon|\bprice|\bdate|,)\s*$", re.I)
+
+
+def reflow_warnings(head):
+    """Rows whose fields look cut short by the reflow, as human-readable lines. Empty when clean."""
+    out = []
+    for r in (head or {}).get("rows") or []:
+        name = r.get("ticker") or (r.get("asset") or "?")[:40]
+        if str(r.get("amount") or "").rstrip().endswith("-"):
+            out.append("%s: the amount is missing its upper bound (%r) -- a page break fell "
+                       "between the two halves" % (name, r.get("amount")))
+        if TRUNCATED_TAIL.search(str(r.get("description") or "")):
+            out.append("%s: the description ends mid-sentence (%r) -- an option's strike or "
+                       "expiry may be missing from it"
+                       % (name, (r.get("description") or "")[-48:]))
+    return out
 
 # ---------------------------------------------------------------- output
 
@@ -393,6 +529,13 @@ def render_report(report, watch=()):
             out.append("      %s" % r["description"])
     if not report["rows"]:
         out.append("  no transaction rows found: read the PDF directly")
+    # Printed with the rows, not instead of them: the rows above are still worth reading, and the
+    # reader has to know WHICH of them not to trust. Silence here is what made the earlier losses
+    # dangerous rather than merely annoying.
+    for w in reflow_warnings(report):
+        out.append("  ! %s" % w)
+    if reflow_warnings(report):
+        out.append("  ! Read this PTR's PDF for the flagged rows before relying on them.")
     out.append("Public disclosure under the STOCK Act, filed up to 45 days after the trade. "
                "Amounts are ranges. Not inside information.")
     return "\n".join(out) + "\n"
@@ -432,7 +575,7 @@ def _parser():
     p.add_argument("--today", help="YYYY-MM-DD, for reproducible runs")
     p.add_argument("--dry-run", action="store_true", help="do not update the state file")
     p.add_argument("--read", action="store_true",
-                   help="also download and read each new PTR (needs pdftotext)")
+                   help="also download and read each new PTR (needs pdftotext or pypdf)")
     p.add_argument("--pdf-dir", default="trader/state/ptr-pdfs")
     p.add_argument("--tickers", nargs="*", help="flag trades in these tickers")
     p.add_argument("--portfolio", default="trader/portfolio.json")
@@ -498,8 +641,9 @@ def _run(args):
     if args.cmd == "fetch":
         path, report = _fetch_and_read(args.doc_id, args.year, args.pdf_dir, args.filed)
         if report is None:
-            print("Saved %s. pdftotext is not installed, so read the PDF directly "
-                  "(Claude can open it), or install poppler (brew install poppler)." % path)
+            print("Saved %s. No PDF reader available: install poppler (brew install "
+                  "poppler) or pypdf (pip install pypdf). Reading the PDF directly needs "
+                  "poppler as well, so the path alone is all this can give you." % path)
             return 0
         if args.json:
             print(json.dumps(report, indent=2))
@@ -550,7 +694,7 @@ def _run(args):
             print("    %s" % r["url"])
         for rep in reports:
             if rep["report"] is None:
-                print("    read %s (pdftotext not installed)" % rep["pdf"])
+                print("    read %s (no pdftotext and no pypdf)" % rep["pdf"])
             else:
                 sys.stdout.write(render_report(rep["report"], watch))
     if not args.dry_run:
