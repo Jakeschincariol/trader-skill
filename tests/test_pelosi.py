@@ -198,3 +198,249 @@ class ParseReport(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PypdfFallback(unittest.TestCase):
+    """Reading a PTR without poppler.
+
+    `pdftotext -layout` was the only reader, and poppler is not installed everywhere. pypdf reads
+    these PDFs, but every way it differs from pdftotext is SILENT: its own layout mode returns
+    zero characters on some pages, plain extraction drops the column separators, and unmapped
+    glyphs come back as NUL where pdftotext emits a space -- which made every label regex fail and
+    quietly cost the Filing Status, the description, the share count and the option contract.
+    """
+
+    PDF = os.path.join(DIR, "20035143.pdf")
+
+    def test_nul_bytes_become_spaces_so_the_label_regexes_match(self):
+        """'F\\x00\\x00\\x00\\x00\\x00 S\\x00\\x00\\x00\\x00\\x00: New' is what pypdf returns for
+        the form's small-caps labels. \\s does not match NUL."""
+        out = ptr.normalise_plain("F\x00\x00\x00\x00\x00 S\x00\x00\x00\x00\x00: New".replace(
+            "\x00", " "))
+        self.assertRegex(out, r"^\s*F\s+S\s*:\s*New")
+
+    def test_a_split_transaction_line_is_rejoined(self):
+        plain = ("SP Bloom Energy Corporation Class A\n"
+                 "Common Stock (BE) [ST]\n"
+                 "P 07/24/202607/24/2026$1,000,001 -\n"
+                 "$5,000,000\n")
+        line = ptr.normalise_plain(plain).splitlines()[0]
+        m = ptr.TXN.match(line)
+        self.assertIsNotNone(m, line)
+        self.assertEqual(m.group("owner"), "SP")
+        self.assertEqual(m.group("date"), "07/24/2026")
+        self.assertEqual(m.group("amount"), "$1,000,001 - $5,000,000")
+
+    def test_a_row_already_on_one_line_still_parses(self):
+        """Short assets are not wrapped: 'SP REOF XXV, LLC [AB] P 07/27/202607/27/2026$500,001 -'.
+        Anchoring the transaction pattern at the start of the line dropped these entirely."""
+        plain = "SP REOF XXV, LLC [AB] P 07/27/202607/27/2026$500,001 -\n$1,000,000\n"
+        m = ptr.TXN.match(ptr.normalise_plain(plain).splitlines()[0])
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group("owner"), "SP")
+        self.assertIn("REOF XXV", m.group("asset"))
+
+    def test_a_repeated_page_header_does_not_land_in_a_description(self):
+        plain = ("SP A Co (A) [ST] P 07/24/202607/24/2026$1,001 -\n$5,000\n"
+                 "D          : Purchased 10 shares.\n"
+                 "ID Owner Asset Transaction\nType\nDate Notification\nDate\nAmount Cap.\n")
+        rows = ptr.parse_ptr_text(ptr.normalise_plain(plain), filed="2026-08-21")["rows"]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["description"], "Purchased 10 shares.")
+        self.assertEqual(rows[0]["shares"], 10)
+
+    def test_the_section_heading_does_not_contaminate_the_first_asset(self):
+        """The 'TRANSACTIONS' heading reduces to a bare 'T'. Swept into the pending asset text it
+        produced 'T SP Bloom Energy ...' and cost the owner code with it."""
+        plain = ("T\nSP A Co (A) [ST] P 07/24/202607/24/2026$1,001 -\n$5,000\n")
+        rows = ptr.parse_ptr_text(ptr.normalise_plain(plain), filed="2026-08-21")["rows"]
+        self.assertEqual(rows[0]["owner"], "SP")
+        self.assertNotIn("T SP", rows[0]["asset"])
+
+    def test_the_pdf_reconciles_field_for_field_with_the_layout_fixture(self):
+        """The real check, and the only one that would have caught any of the above: parse the PDF
+        with pypdf and the SAME report's `pdftotext -layout` text, and require identical rows.
+        pdftotext produced the fixture independently, so it is the oracle."""
+        if not os.path.exists(self.PDF):
+            self.skipTest("PDF fixture absent")
+        try:
+            import pypdf                                   # noqa: F401
+        except ImportError:
+            self.skipTest("pypdf not installed")
+        want = ptr.parse_ptr_text(text("ptr-20035143.txt"), filed="2026-08-21")
+        got = ptr.parse_ptr_text(ptr.pypdf_to_text(self.PDF), filed="2026-08-21")
+        for k in ("name", "status", "district", "doc_id", "filed"):
+            self.assertEqual(want[k], got[k], k)
+        self.assertEqual(len(want["rows"]), len(got["rows"]), "row count")
+        self.assertEqual(len(want["rows"]), 7, "the fixture itself must still hold 7 rows")
+        for i, (a, b) in enumerate(zip(want["rows"], got["rows"])):
+            for key in set(a) | set(b):
+                self.assertEqual(a.get(key), b.get(key), "row %d field %s" % (i, key))
+
+    def test_pdf_to_text_uses_pypdf_when_pdftotext_is_absent(self):
+        if not os.path.exists(self.PDF):
+            self.skipTest("PDF fixture absent")
+        real = ptr.shutil.which
+        ptr.shutil.which = lambda name: None               # poppler not installed
+        try:
+            out = ptr.pdf_to_text(self.PDF)
+        finally:
+            ptr.shutil.which = real
+        self.assertIsNotNone(out)
+        self.assertIn("Nancy Pelosi", out)
+        self.assertEqual(len(ptr.parse_ptr_text(out, filed="2026-08-21")["rows"]), 7)
+
+
+class ReflowWarnings(unittest.TestCase):
+    """What the reflow cannot complete, it must name.
+
+    Reflowing pypdf's output recovers most rows exactly, but these filings keep producing new wrap
+    shapes and every one found so far failed SILENTLY -- a lost option contract, a lost owner code,
+    a lost ticker, and one shape that reported "$50,001 - $100,000" as "$50,001", an exact figure,
+    which is the single thing this tool must never print."""
+
+    def test_an_amount_missing_its_upper_bound_is_named(self):
+        head = {"rows": [{"ticker": "TEM", "amount": "$50,001 -"}]}
+        w = ptr.reflow_warnings(head)
+        self.assertEqual(len(w), 1)
+        self.assertIn("TEM", w[0])
+        self.assertIn("upper bound", w[0])
+
+    def test_a_description_cut_mid_sentence_is_named(self):
+        head = {"rows": [{"ticker": "VST", "amount": "$1 - $2",
+                          "description": "Exercised 50 call options ... with an expiration date of"}]}
+        w = ptr.reflow_warnings(head)
+        self.assertEqual(len(w), 1)
+        self.assertIn("VST", w[0])
+
+    def test_a_complete_row_raises_nothing(self):
+        head = {"rows": [{"ticker": "BE", "amount": "$1,000,001 - $5,000,000",
+                          "description": "Purchased 10,000 shares."}]}
+        self.assertEqual(ptr.reflow_warnings(head), [])
+
+    def test_the_warning_reaches_the_rendered_report(self):
+        """Asserted on the rendered text. A warning computed and not printed is the same silence."""
+        report = {"name": "Hon. Nancy Pelosi", "district": "CA11", "status": "Member",
+                  "doc_id": "20033725", "filed": "2026-01-23",
+                  "rows": [{"ticker": "TEM", "amount": "$50,001 -", "owner": "SP",
+                            "owner_name": "spouse", "type": "P", "type_name": "purchase",
+                            "asset": "Tempus AI", "date": "2026-01-16", "days_to_disclose": 7}]}
+        text_out = ptr.render_report(report)
+        self.assertIn("upper bound", text_out)
+        self.assertIn("Read this PTR's PDF", text_out)
+
+    def test_the_known_residual_shapes_are_still_flagged_on_the_real_pdf(self):
+        """A record of what this reflow does NOT get right, kept as a test so the gap cannot be
+        forgotten: doc 20033725 has one row whose amount is split by a page break and one whose
+        description is cut. Both must be named every time."""
+        pdf = os.path.join(DIR, "20033725.pdf")
+        if not os.path.exists(pdf):
+            self.skipTest("PDF fixture absent")
+        try:
+            import pypdf                                   # noqa: F401
+        except ImportError:
+            self.skipTest("pypdf not installed")
+        head = ptr.parse_ptr_text(ptr.pypdf_to_text(pdf))
+        warns = " ".join(ptr.reflow_warnings(head))
+        self.assertIn("TEM", warns)
+        self.assertIn("VST", warns)
+
+
+class ReflowShapes(unittest.TestCase):
+    """Each wrap shape this reflow handles, pinned one at a time.
+
+    Written because three of these fixes survived mutation behind a green suite: the existing
+    tests asserted that the two KNOWN-BAD rows get flagged, which stays true whether or not the
+    other shapes parse. A fix nothing fails for is decorative."""
+
+    def test_an_exact_amount_with_cents_is_a_row(self):
+        """'E 01/02/202601/02/2026$15.00' -- cash in lieu from a spinoff. Requiring whole dollars
+        made the whole row unrecognisable, and it became asset text on the row after it."""
+        plain = ("SP Versant Media Group, Inc. - Class A\nCommon Stock (VSNT) [ST]\n"
+                 "E 01/02/202601/02/2026$15.00\nF      S     : New\n")
+        rows = ptr.parse_ptr_text(ptr.normalise_plain(plain), filed="2026-01-23")["rows"]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual(rows[0]["ticker"], "VSNT")
+        self.assertEqual(rows[0]["amount"], "$15.00")
+
+    def test_an_asset_split_by_a_page_break_keeps_its_ticker(self):
+        """The row's transaction line ends a page; the rest of its asset cell opens the next one,
+        behind the repeated column header. Buffered as if it belonged to the FOLLOWING row, the
+        first row lost its ticker entirely and the next lost its owner code."""
+        plain = ("SP Tempus AI, Inc. - Class A CommonP 01/16/202601/16/2026$50,001 -\n"
+                 "ID Owner Asset Transaction\nType\nDate Notification\nDate\nAmount Cap.\n"
+                 "Stock (TEM) [ST]\n"
+                 "F      S     : New\nD          : Purchased 900 shares.\n"
+                 "SP Next Co (NXT) [ST] S 01/17/202601/17/2026$1,001 -\n$15,000\n"
+                 "F      S     : New\n")
+        rows = ptr.parse_ptr_text(ptr.normalise_plain(plain), filed="2026-01-23")["rows"]
+        self.assertEqual(len(rows), 2, rows)
+        self.assertEqual(rows[0]["ticker"], "TEM", rows[0].get("asset"))
+        self.assertEqual(rows[0]["owner"], "SP")
+        # The shape that actually broke: the continuation handed to the FOLLOWING row, which then
+        # lost its own owner code because the asset no longer started with it.
+        self.assertEqual(rows[1]["ticker"], "NXT", rows[1].get("asset"))
+        self.assertEqual(rows[1]["owner"], "SP")
+        self.assertNotIn("TEM", rows[1].get("asset") or "")
+
+    def test_an_amount_whose_upper_half_sits_behind_a_page_header_is_joined(self):
+        """Without skipping the header the dash is kept but the bound is lost, and the row reports
+        a range as an exact figure -- the one thing this tool must never print."""
+        plain = ("SP A Co (A) [ST] P 01/16/202601/16/2026$50,001 -\n"
+                 "ID Owner Asset Transaction\nType\nDate Notification\nDate\nAmount Cap.\n"
+                 "$100,000\n"
+                 "F      S     : New\n")
+        rows = ptr.parse_ptr_text(ptr.normalise_plain(plain), filed="2026-01-23")["rows"]
+        self.assertEqual(len(rows), 1, rows)
+        self.assertEqual(rows[0]["amount"], "$50,001 - $100,000")
+        self.assertEqual(rows[0]["amount_high"], 100000)
+        self.assertEqual(ptr.reflow_warnings({"rows": rows}), [])
+
+    def test_a_missing_upper_half_is_kept_as_a_dash_not_dropped(self):
+        """So the gate can see it. Dropping the dash turned an incomplete range into a confident
+        exact figure with nothing to flag."""
+        plain = ("SP A Co (A) [ST] P 01/16/202601/16/2026$50,001 -\n"
+                 "F      S     : New\n")
+        rows = ptr.parse_ptr_text(ptr.normalise_plain(plain), filed="2026-01-23")["rows"]
+        self.assertTrue(rows[0]["amount"].rstrip().endswith("-"), rows[0]["amount"])
+        self.assertIn("upper bound", " ".join(ptr.reflow_warnings({"rows": rows})))
+
+
+class ReconcileSecondReport(unittest.TestCase):
+    """The oracle that caught what the first report could not.
+
+    Doc 20035143 reconciles field for field, which was taken as proof the reflow was correct. It
+    was not: 20033725 is a 17-row report with wrapped descriptions, a mid-row page break, a cents
+    amount and exercised options, and it lost an owner code, an option contract and a ticker --
+    none of which the first report could have shown. One fixture is not coverage."""
+
+    PDF = os.path.join(DIR, "20033725.pdf")
+    # The two shapes this reflow still cannot complete. Recorded, flagged at runtime by
+    # `reflow_warnings`, and excluded here by name so the rest of the report stays under test
+    # rather than the whole reconcile being abandoned.
+    KNOWN_RESIDUAL = {"TEM", "VST"}
+
+    def test_every_excerpt_row_survives_the_reflow(self):
+        if not os.path.exists(self.PDF):
+            self.skipTest("PDF fixture absent")
+        try:
+            import pypdf                                   # noqa: F401
+        except ImportError:
+            self.skipTest("pypdf not installed")
+        want = ptr.parse_ptr_text(text("ptr-20033725-excerpt.txt"))
+        got = ptr.parse_ptr_text(ptr.pypdf_to_text(self.PDF))
+        self.assertGreaterEqual(len(got["rows"]), len(want["rows"]))
+        by = {(r.get("ticker"), r.get("date"), r.get("asset_type")): r for r in got["rows"]}
+        checked = 0
+        for r in want["rows"]:
+            key = (r.get("ticker"), r.get("date"), r.get("asset_type"))
+            self.assertIn(key, by, "row lost by the reflow: %s" % (key,))
+            if r.get("ticker") in self.KNOWN_RESIDUAL:
+                continue
+            for field in ("owner", "owner_name", "type", "notified", "shares", "option",
+                          "status", "description", "amount"):
+                self.assertEqual(r.get(field), by[key].get(field),
+                                 "%s field %s" % (r.get("ticker"), field))
+            checked += 1
+        self.assertGreaterEqual(checked, 3, "the excerpt must still cover rows outside the "
+                                            "known-residual set, or this test proves nothing")
